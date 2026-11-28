@@ -1,7 +1,7 @@
-
 import jwt from 'jsonwebtoken';
+import pool from '../config/db.js';
 
-export const authenticateToken = (req, res, next) => {
+export const authenticateToken = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
 
@@ -21,7 +21,6 @@ export const authenticateToken = (req, res, next) => {
 
     if (!process.env.JWT_SECRET) {
       console.error('JWT_SECRET is not configured');
-
       return res.status(500).json({
         message: 'Internal server error'
       });
@@ -30,15 +29,30 @@ export const authenticateToken = (req, res, next) => {
     const decoded = jwt.verify(
       token,
       process.env.JWT_SECRET,
-      {
-        algorithms: ['HS256']
-      }
+      { algorithms: ['HS256'] }
     );
 
-    req.user = decoded;
+    // Always verify fresh role & active status from PostgreSQL
+    const userRes = await pool.query(
+      'SELECT id, username, email, role, is_active FROM users WHERE id = $1',
+      [decoded.id]
+    );
 
+    if (userRes.rows.length === 0) {
+      return res.status(401).json({
+        message: 'User account no longer exists.'
+      });
+    }
+
+    const currentUser = userRes.rows[0];
+    if (!currentUser.is_active) {
+      return res.status(403).json({
+        message: 'Account is deactivated. Contact an administrator.'
+      });
+    }
+
+    req.user = currentUser;
     next();
-
   } catch (error) {
     if (
       error.name === 'TokenExpiredError' ||
@@ -50,9 +64,24 @@ export const authenticateToken = (req, res, next) => {
     }
 
     console.error('Authentication error:', error);
-
     return res.status(500).json({
       message: 'Internal server error'
     });
   }
+};
+
+export const requireRole = (...allowedRoles) => (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      message: 'Authentication required.'
+    });
+  }
+
+  if (!allowedRoles.includes(req.user.role)) {
+    return res.status(403).json({
+      message: 'Forbidden. Insufficient permissions for this action.'
+    });
+  }
+
+  next();
 };

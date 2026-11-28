@@ -1,9 +1,8 @@
-
 import pool from '../config/db.js';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 
-// REGISTER USER
+// REGISTER USER (Always creates standard 'user' role)
 export const registerUser = async (req, res) => {
     try {
         const { username, email, password } = req.body;
@@ -34,9 +33,9 @@ export const registerUser = async (req, res) => {
         const hashedPassword = await bcrypt.hash(password, 10);
 
         const result = await pool.query(
-            `INSERT INTO users (username, email, password_hash)
-             VALUES ($1, $2, $3)
-             RETURNING id, username, email`,
+            `INSERT INTO users (username, email, password_hash, role, is_active)
+             VALUES ($1, $2, $3, 'user', TRUE)
+             RETURNING id, username, email, role, is_active, created_at`,
             [username, email, hashedPassword]
         );
 
@@ -54,7 +53,6 @@ export const registerUser = async (req, res) => {
     }
 };
 
-
 // LOGIN USER
 export const loginUser = async (req, res) => {
     try {
@@ -67,7 +65,7 @@ export const loginUser = async (req, res) => {
         }
 
         const result = await pool.query(
-            'SELECT id, username, email, password_hash FROM users WHERE email = $1',
+            'SELECT id, username, email, password_hash, role, is_active FROM users WHERE email = $1',
             [email]
         );
 
@@ -90,6 +88,12 @@ export const loginUser = async (req, res) => {
             });
         }
 
+        if (!user.is_active) {
+            return res.status(403).json({
+                message: 'Account is deactivated. Contact an administrator.'
+            });
+        }
+
         if (!process.env.JWT_SECRET) {
             throw new Error('JWT_SECRET is not configured');
         }
@@ -98,7 +102,8 @@ export const loginUser = async (req, res) => {
             {
                 id: user.id,
                 email: user.email,
-                username: user.username
+                username: user.username,
+                role: user.role
             },
             process.env.JWT_SECRET,
             { expiresIn: '24h' }
@@ -110,7 +115,9 @@ export const loginUser = async (req, res) => {
             user: {
                 id: user.id,
                 username: user.username,
-                email: user.email
+                email: user.email,
+                role: user.role,
+                is_active: user.is_active
             }
         });
 
@@ -123,14 +130,13 @@ export const loginUser = async (req, res) => {
     }
 };
 
-
 // GET CURRENT USER (PROTECTED)
 export const getMe = async (req, res) => {
     try {
         const userId = req.user.id;
 
         const result = await pool.query(
-            `SELECT id, username, email
+            `SELECT id, username, email, role, is_active, created_at
              FROM users
              WHERE id = $1`,
             [userId]

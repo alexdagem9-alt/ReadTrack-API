@@ -1,4 +1,3 @@
-
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -6,6 +5,8 @@ import pool from './config/db.js';
 import userRoutes from './routes/userRoutes.js';
 import bookRoutes from './routes/bookRoutes.js';
 import readingProgressRoutes from './routes/readingProgressRoutes.js';
+import adminRoutes from './routes/adminRoutes.js';
+import { generalLimiter } from './middleware/rateLimiter.js';
 
 // Load environment variables
 dotenv.config();
@@ -16,6 +17,7 @@ const PORT = process.env.PORT || 5000;
 // MIDDLEWARES
 app.use(cors());
 app.use(express.json());
+app.use(generalLimiter);
 
 // HOME ROUTE
 app.get('/', (req, res) => {
@@ -52,6 +54,21 @@ app.get('/db_test', async (req, res) => {
   }
 });
 
+// PUBLIC SERVICE FLAGS (for UI status indicators)
+app.get('/api/services/status', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT service_key, is_enabled FROM services_config');
+    const flags = {};
+    for (const row of result.rows) {
+      flags[row.service_key] = row.is_enabled;
+    }
+    res.status(200).json({ services: flags });
+  } catch (error) {
+    console.error('Public service status error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
 // USER ROUTES
 app.use('/api/users', userRoutes);
 
@@ -60,6 +77,9 @@ app.use('/api/books', bookRoutes);
 
 // READING PROGRESS ROUTES
 app.use('/api/reading-progress', readingProgressRoutes);
+
+// ADMIN & SUPER ADMIN PORTAL ROUTES
+app.use('/api/admin', adminRoutes);
 
 // DATABASE CONNECTION CHECK
 pool.connect((err, client, release) => {

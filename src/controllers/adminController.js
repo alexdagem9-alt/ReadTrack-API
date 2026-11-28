@@ -1,0 +1,588 @@
+import bcrypt from 'bcrypt';
+import pool from '../config/db.js';
+
+const VALID_ROLES = ['user', 'admin', 'super_admin'];
+
+async function recordAudit(actorId, action, targetType, targetId, details = {}) {
+  try {
+    await pool.query(
+      `INSERT INTO audit_logs (actor_id, action, target_type, target_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [actorId, action, targetType, String(targetId ?? ''), JSON.stringify(details)]
+    );
+  } catch (err) {
+    console.error('Audit log insert error:', err.message);
+  }
+}
+
+// GET /api/admin/overview (admin, super_admin)
+export const getAdminOverview = async (req, res) => {
+  try {
+    const [usersAgg, booksAgg, progressAgg, servicesAgg] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE is_active = TRUE)::int AS active,
+          COUNT(*) FILTER (WHERE is_active = FALSE)::int AS inactive,
+          COUNT(*) FILTER (WHERE role = 'super_admin')::int AS super_admins,
+          COUNT(*) FILTER (WHERE role = 'admin')::int AS admins,
+          COUNT(*) FILTER (WHERE role = 'user')::int AS regular_users
+        FROM users
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_books,
+          COALESCE(SUM(total_pages), 0)::int AS total_book_pages
+        FROM books
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_sessions,
+          COALESCE(SUM(pages_read), 0)::int AS total_pages_read,
+          COALESCE(SUM(pages_read) FILTER (WHERE reading_date = CURRENT_DATE), 0)::int AS pages_today,
+          COALESCE(SUM(pages_read) FILTER (WHERE reading_date >= CURRENT_DATE - INTERVAL '6 days'), 0)::int AS pages_last_7_days
+        FROM reading_progress
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*) FILTER (WHERE service_key <> 'maintenance_mode')::int AS total_services,
+          COUNT(*) FILTER (WHERE service_key <> 'maintenance_mode' AND is_enabled = TRUE)::int AS enabled_services,
+          BOOL_OR(service_key = 'maintenance_mode' AND is_enabled = TRUE) AS maintenance_mode
+        FROM services_config
+      `),
+    ]);
+
+    return res.status(200).json({
+      users: usersAgg.rows[0],
+      books: booksAgg.rows[0],
+      progress: progressAgg.rows[0],
+      services: servicesAgg.rows[0],
+    });
+  } catch (error) {
+    console.error('Admin overview error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/users (admin, super_admin)
+export const getAllUsers = async (req, res) => {
+  try {
+    const { search = '', role = '', status = '' } = req.query;
+    const conditions = [];
+    const params = [];
+
+    if (search.trim()) {
+      params.push(`%${search.trim()}%`);
+      conditions.push(`(u.username ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
+    }
+    if (VALID_ROLES.includes(role)) {
+      params.push(role);
+      conditions.push(`u.role = $${params.length}`);
+    }
+    if (status === 'active') {
+      conditions.push('u.is_active = TRUE');
+    } else if (status === 'inactive') {
+      conditions.push('u.is_active = FALSE');
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const result = await pool.query(
+      `SELECT
+        u.id,
+        u.username,
+        u.email,
+        u.role,
+        u.is_active,
+        u.created_at,
+        u.updated_at,
+        COUNT(DISTINCT b.id)::int AS books_count,
+        COUNT(rp.id)::int AS sessions_count,
+        COALESCE(SUM(rp.pages_read), 0)::int AS total_pages_read
+      FROM users u
+      LEFT JOIN books b ON b.user_id = u.id
+      LEFT JOIN reading_progress rp ON rp.book_id = b.id
+      ${whereClause}
+      GROUP BY u.id
+      ORDER BY u.id ASC`,
+      params
+    );
+
+    return res.status(200).json({
+      count: result.rows.length,
+      users: result.rows,
+    });
+  } catch (error) {
+    console.error('Admin get users error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// POST /api/admin/users (super_admin only)
+export const createUserBySuperAdmin = async (req, res) => {
+  try {
+    const { username, email, password, role = 'user', is_active = true } = req.body;
+
+    if (!username || !email || !password) {
+      return res.status(400).json({ message: 'Username, email, and password are required.' });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters.' });
+    }
+    if (!VALID_ROLES.includes(role)) {
+      return res.status(400).json({ message: 'Invalid role specified.' });
+    }
+
+    const existing = await pool.query('SELECT id FROM users WHERE email = $1', [email.trim()]);
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ message: 'Email already exists' });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const created = await pool.query(
+      `INSERT INTO users (username, email, password_hash, role, is_active)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, username, email, role, is_active, created_at`,
+      [username.trim(), email.trim(), hash, role, Boolean(is_active)]
+    );
+
+    const user = created.rows[0];
+    await recordAudit(req.user.id, 'USER_CREATED', 'user', user.id, {
+      email: user.email,
+      role: user.role,
+    });
+
+    return res.status(201).json({
+      message: 'User created successfully',
+      user,
+    });
+  } catch (error) {
+    console.error('Super admin create user error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// PATCH /api/admin/users/:id/role (super_admin only)
+export const updateUserRole = async (req, res) => {
+  try {
+    const targetId = Number.parseInt(req.params.id, 10);
+    const { role } = req.body;
+
+    if (!Number.isInteger(targetId)) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
+    if (!VALID_ROLES.includes(role)) {
+      return res.status(400).json({ message: 'Role must be user, admin, or super_admin.' });
+    }
+    if (targetId === req.user.id) {
+      return res.status(400).json({ message: 'You cannot change your own role.' });
+    }
+
+    const existing = await pool.query('SELECT id, username, email, role FROM users WHERE id = $1', [targetId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    const previousRole = existing.rows[0].role;
+    if (previousRole === 'super_admin' && role !== 'super_admin') {
+      const countRes = await pool.query(
+        "SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'super_admin' AND is_active = TRUE"
+      );
+      if (countRes.rows[0].cnt <= 1) {
+        return res.status(400).json({ message: 'Cannot demote the last active Super Admin.' });
+      }
+    }
+
+    const updated = await pool.query(
+      `UPDATE users
+       SET role = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, username, email, role, is_active, updated_at`,
+      [role, targetId]
+    );
+
+    await recordAudit(req.user.id, 'USER_ROLE_UPDATED', 'user', targetId, {
+      from: previousRole,
+      to: role,
+      email: existing.rows[0].email,
+    });
+
+    return res.status(200).json({
+      message: 'User role updated successfully',
+      user: updated.rows[0],
+    });
+  } catch (error) {
+    console.error('Update user role error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// PATCH /api/admin/users/:id/status (admin for regular users; super_admin for any non-self user)
+export const updateUserStatus = async (req, res) => {
+  try {
+    const targetId = Number.parseInt(req.params.id, 10);
+    const { is_active } = req.body;
+
+    if (!Number.isInteger(targetId)) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
+    if (typeof is_active !== 'boolean') {
+      return res.status(400).json({ message: 'is_active must be a boolean.' });
+    }
+    if (targetId === req.user.id) {
+      return res.status(400).json({ message: 'You cannot deactivate your own account.' });
+    }
+
+    const existing = await pool.query('SELECT id, email, role, is_active FROM users WHERE id = $1', [targetId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    const target = existing.rows[0];
+    if (req.user.role !== 'super_admin' && (target.role === 'admin' || target.role === 'super_admin')) {
+      return res.status(403).json({
+        message: 'Only a Super Admin can change the status of Admin or Super Admin accounts.',
+      });
+    }
+
+    if (target.role === 'super_admin' && is_active === false) {
+      const countRes = await pool.query(
+        "SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'super_admin' AND is_active = TRUE"
+      );
+      if (countRes.rows[0].cnt <= 1) {
+        return res.status(400).json({ message: 'Cannot deactivate the last active Super Admin.' });
+      }
+    }
+
+    const updated = await pool.query(
+      `UPDATE users
+       SET is_active = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, username, email, role, is_active, updated_at`,
+      [is_active, targetId]
+    );
+
+    await recordAudit(req.user.id, 'USER_STATUS_UPDATED', 'user', targetId, {
+      email: target.email,
+      is_active,
+    });
+
+    return res.status(200).json({
+      message: 'User status updated successfully',
+      user: updated.rows[0],
+    });
+  } catch (error) {
+    console.error('Update user status error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// DELETE /api/admin/users/:id (super_admin only)
+export const deleteUserBySuperAdmin = async (req, res) => {
+  try {
+    const targetId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(targetId)) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
+    if (targetId === req.user.id) {
+      return res.status(400).json({ message: 'You cannot delete your own account.' });
+    }
+
+    const existing = await pool.query('SELECT id, username, email, role FROM users WHERE id = $1', [targetId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    const target = existing.rows[0];
+    if (target.role === 'super_admin') {
+      const countRes = await pool.query(
+        "SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'super_admin'"
+      );
+      if (countRes.rows[0].cnt <= 1) {
+        return res.status(400).json({ message: 'Cannot delete the last Super Admin.' });
+      }
+    }
+
+    await pool.query('DELETE FROM users WHERE id = $1', [targetId]);
+
+    await recordAudit(req.user.id, 'USER_DELETED', 'user', targetId, {
+      username: target.username,
+      email: target.email,
+      role: target.role,
+    });
+
+    return res.status(200).json({ message: 'User deleted successfully' });
+  } catch (error) {
+    console.error('Delete user error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/books (admin, super_admin)
+export const getAllBooksAdmin = async (req, res) => {
+  try {
+    const { search = '' } = req.query;
+    const params = [];
+    let whereClause = '';
+
+    if (search.trim()) {
+      params.push(`%${search.trim()}%`);
+      whereClause = `WHERE b.title ILIKE $1 OR b.author ILIKE $1 OR u.username ILIKE $1 OR u.email ILIKE $1`;
+    }
+
+    const result = await pool.query(
+      `SELECT
+        b.id,
+        b.user_id,
+        b.title,
+        b.author,
+        b.total_pages,
+        b.created_at,
+        u.username AS owner_username,
+        u.email AS owner_email,
+        COALESCE(SUM(rp.pages_read), 0)::int AS pages_read,
+        COUNT(rp.id)::int AS sessions_count
+      FROM books b
+      JOIN users u ON u.id = b.user_id
+      LEFT JOIN reading_progress rp ON rp.book_id = b.id
+      ${whereClause}
+      GROUP BY b.id, u.username, u.email
+      ORDER BY b.created_at DESC, b.id DESC`,
+      params
+    );
+
+    return res.status(200).json({
+      count: result.rows.length,
+      books: result.rows,
+    });
+  } catch (error) {
+    console.error('Admin get books error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// DELETE /api/admin/books/:id (admin, super_admin)
+export const deleteBookAdmin = async (req, res) => {
+  try {
+    const bookId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(bookId)) {
+      return res.status(400).json({ message: 'Invalid book ID.' });
+    }
+
+    const deleted = await pool.query(
+      'DELETE FROM books WHERE id = $1 RETURNING id, title, user_id',
+      [bookId]
+    );
+
+    if (deleted.rows.length === 0) {
+      return res.status(404).json({ message: 'Book not found.' });
+    }
+
+    await recordAudit(req.user.id, 'BOOK_DELETED_BY_ADMIN', 'book', bookId, {
+      title: deleted.rows[0].title,
+      owner_id: deleted.rows[0].user_id,
+    });
+
+    return res.status(200).json({ message: 'Book deleted successfully' });
+  } catch (error) {
+    console.error('Admin delete book error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/progress (admin, super_admin)
+export const getAllProgressAdmin = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT
+        rp.id,
+        rp.book_id,
+        rp.pages_read,
+        rp.reading_date,
+        rp.created_at,
+        b.title AS book_title,
+        b.total_pages,
+        u.id AS user_id,
+        u.username AS owner_username,
+        u.email AS owner_email
+      FROM reading_progress rp
+      JOIN books b ON b.id = rp.book_id
+      JOIN users u ON u.id = b.user_id
+      ORDER BY rp.reading_date DESC, rp.created_at DESC
+      LIMIT 200`
+    );
+
+    return res.status(200).json({
+      count: result.rows.length,
+      progress: result.rows,
+    });
+  } catch (error) {
+    console.error('Admin get progress error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// DELETE /api/admin/progress/:id (admin, super_admin)
+export const deleteProgressAdmin = async (req, res) => {
+  try {
+    const progressId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(progressId)) {
+      return res.status(400).json({ message: 'Invalid reading progress ID.' });
+    }
+
+    const deleted = await pool.query(
+      'DELETE FROM reading_progress WHERE id = $1 RETURNING id, book_id, pages_read',
+      [progressId]
+    );
+
+    if (deleted.rows.length === 0) {
+      return res.status(404).json({ message: 'Reading progress entry not found.' });
+    }
+
+    await recordAudit(req.user.id, 'PROGRESS_DELETED_BY_ADMIN', 'reading_progress', progressId, {
+      book_id: deleted.rows[0].book_id,
+      pages_read: deleted.rows[0].pages_read,
+    });
+
+    return res.status(200).json({ message: 'Reading progress deleted successfully' });
+  } catch (error) {
+    console.error('Admin delete progress error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/services (admin, super_admin)
+export const getServicesConfig = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT
+        s.service_key,
+        s.display_name,
+        s.description,
+        s.is_enabled,
+        s.updated_at,
+        u.username AS updated_by_username
+      FROM services_config s
+      LEFT JOIN users u ON u.id = s.updated_by
+      ORDER BY s.service_key ASC`
+    );
+
+    return res.status(200).json({ services: result.rows });
+  } catch (error) {
+    console.error('Get services config error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// PATCH /api/admin/services/:key (super_admin only)
+export const toggleServiceConfig = async (req, res) => {
+  try {
+    const { key } = req.params;
+    const { is_enabled } = req.body;
+
+    if (typeof is_enabled !== 'boolean') {
+      return res.status(400).json({ message: 'is_enabled must be a boolean.' });
+    }
+
+    const updated = await pool.query(
+      `UPDATE services_config
+       SET is_enabled = $1, updated_by = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE service_key = $3
+       RETURNING *`,
+      [is_enabled, req.user.id, key]
+    );
+
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ message: 'Service not found.' });
+    }
+
+    await recordAudit(req.user.id, 'SERVICE_TOGGLED', 'service', key, {
+      is_enabled,
+    });
+
+    return res.status(200).json({
+      message: 'Service configuration updated',
+      service: updated.rows[0],
+    });
+  } catch (error) {
+    console.error('Toggle service error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/audit-logs (admin, super_admin)
+export const getAuditLogs = async (req, res) => {
+  try {
+    const limit = Math.min(100, Math.max(10, Number.parseInt(req.query.limit, 10) || 50));
+    const result = await pool.query(
+      `SELECT
+        a.id,
+        a.action,
+        a.target_type,
+        a.target_id,
+        a.details,
+        a.created_at,
+        u.username AS actor_username,
+        u.email AS actor_email,
+        u.role AS actor_role
+      FROM audit_logs a
+      LEFT JOIN users u ON u.id = a.actor_id
+      ORDER BY a.created_at DESC, a.id DESC
+      LIMIT $1`,
+      [limit]
+    );
+
+    return res.status(200).json({
+      count: result.rows.length,
+      logs: result.rows,
+    });
+  } catch (error) {
+    console.error('Get audit logs error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/system (super_admin only)
+export const getSystemStats = async (req, res) => {
+  try {
+    const [dbInfo, tableCounts, services] = await Promise.all([
+      pool.query(`
+        SELECT
+          version() AS pg_version,
+          current_database() AS database_name,
+          pg_size_pretty(pg_database_size(current_database())) AS database_size,
+          NOW() AS server_time
+      `),
+      pool.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM users) AS users_rows,
+          (SELECT COUNT(*)::int FROM books) AS books_rows,
+          (SELECT COUNT(*)::int FROM reading_progress) AS reading_progress_rows,
+          (SELECT COUNT(*)::int FROM services_config) AS services_rows,
+          (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs_rows
+      `),
+      pool.query('SELECT service_key, display_name, is_enabled, updated_at FROM services_config ORDER BY service_key'),
+    ]);
+
+    const mem = process.memoryUsage();
+    return res.status(200).json({
+      database: dbInfo.rows[0],
+      tables: tableCounts.rows[0],
+      services: services.rows,
+      runtime: {
+        node_version: process.version,
+        platform: process.platform,
+        uptime_seconds: Math.floor(process.uptime()),
+        rss_mb: Math.round(mem.rss / 1024 / 1024),
+        heap_used_mb: Math.round(mem.heapUsed / 1024 / 1024),
+        pool_total: pool.totalCount,
+        pool_idle: pool.idleCount,
+        pool_waiting: pool.waitingCount,
+      },
+    });
+  } catch (error) {
+    console.error('Get system stats error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
