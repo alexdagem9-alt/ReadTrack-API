@@ -1,6 +1,11 @@
 // API client strictly aligned with ReadTrack API endpoints, payloads, RBAC, and status codes.
 
-const BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
+const rawBaseUrl = import.meta.env.VITE_API_BASE_URL;
+if (import.meta.env.PROD && !rawBaseUrl) {
+  console.warn('VITE_API_BASE_URL is not configured; falling back to http://localhost:3000');
+}
+const BASE_URL = (rawBaseUrl || 'http://localhost:3000').trim().replace(/\/+$/, '');
+const REQUEST_TIMEOUT_MS = 45000;
 const TOKEN_KEY = 'readtrack.jwt';
 const USER_KEY = 'readtrack.user';
 
@@ -48,7 +53,7 @@ export class ApiError extends Error {
 
 async function request(path, { method = 'GET', body, auth = true, emptyOn404 = false } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   const headers = { 'Content-Type': 'application/json' };
   const token = tokenStore.get();

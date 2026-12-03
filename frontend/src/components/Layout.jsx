@@ -80,7 +80,7 @@ function NavLinks({ onNavigate }) {
 function SidebarContent({ onNavigate }) {
   const { user, role, logout } = useAuth();
   const { t } = useI18n();
-  const display = user?.username || user?.email || 'Reader';
+  const display = (user?.username || user?.email || 'Reader').trim() || 'Reader';
 
   const roleBadgeClass =
     role === 'super_admin' ? 'badge-danger' : role === 'admin' ? 'badge-accent' : 'badge-muted';

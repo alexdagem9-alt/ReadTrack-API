@@ -1,5 +1,5 @@
-
 import { pathToFileURL } from 'node:url';
+import bcrypt from 'bcrypt';
 import pool from '../config/db.js';
 
 export async function runMigrations() {
@@ -8,14 +8,53 @@ export async function runMigrations() {
   try {
     await client.query('BEGIN');
 
-    // 1. Add RBAC and account status columns
+    // Serialize concurrent boots (e.g., Render zero-downtime rolling deploys)
+    await client.query('SELECT pg_advisory_xact_lock(847291)');
+
+    // 1. Ensure core tables exist on fresh databases (e.g., new Supabase project)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(50) NOT NULL,
+        email VARCHAR(255) NOT NULL UNIQUE,
+        password_hash VARCHAR(255) NOT NULL,
+        role VARCHAR(20) NOT NULL DEFAULT 'user',
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS books (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        title VARCHAR(255) NOT NULL,
+        author VARCHAR(150),
+        total_pages INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS reading_progress (
+        id SERIAL PRIMARY KEY,
+        book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+        pages_read INTEGER NOT NULL DEFAULT 0,
+        reading_date DATE DEFAULT CURRENT_DATE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    // 2. Add RBAC and account status columns if upgrading an older database
     await client.query(`
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'user',
-        ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+        ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
     `);
 
-    // 2. Ensure role constraint exists
+    // 3. Ensure role constraint exists
     await client.query(`
       DO $$
       BEGIN
@@ -30,7 +69,7 @@ export async function runMigrations() {
       $$;
     `);
 
-    // 3. Create services_config table
+    // 4. Create services_config table
     await client.query(`
       CREATE TABLE IF NOT EXISTS services_config (
         service_key VARCHAR(64) PRIMARY KEY,
@@ -42,7 +81,7 @@ export async function runMigrations() {
       );
     `);
 
-    // 4. Create audit_logs table
+    // 5. Create audit_logs table
     await client.query(`
       CREATE TABLE IF NOT EXISTS audit_logs (
         id SERIAL PRIMARY KEY,
@@ -55,7 +94,7 @@ export async function runMigrations() {
       );
     `);
 
-    // 5. Create helpful indexes
+    // 6. Create helpful indexes
     await client.query(`
       CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
       CREATE INDEX IF NOT EXISTS idx_books_user_id ON books(user_id);
@@ -63,7 +102,7 @@ export async function runMigrations() {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
     `);
 
-    // 6. Seed default service toggles
+    // 7. Seed default service toggles
     await client.query(`
       INSERT INTO services_config (service_key, display_name, description, is_enabled)
       VALUES
@@ -74,14 +113,33 @@ export async function runMigrations() {
       ON CONFLICT (service_key) DO NOTHING;
     `);
 
-    await client.query('COMMIT');
-    console.log('RBAC & services migration completed successfully.');
+    // 8. Optional env-driven Super Admin bootstrap (never uses hardcoded credentials)
+    const adminEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+    const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
+    const adminUsername = (process.env.BOOTSTRAP_ADMIN_USERNAME?.trim() || 'super_admin').slice(0, 50);
 
+    if (adminEmail && typeof adminPassword === 'string' && adminPassword.length >= 8) {
+      const existingAdmin = await client.query(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1)',
+        [adminEmail]
+      );
+      if (existingAdmin.rows.length === 0) {
+        const hash = await bcrypt.hash(adminPassword, 10);
+        await client.query(
+          `INSERT INTO users (username, email, password_hash, role, is_active)
+           VALUES ($1, $2, $3, 'super_admin', TRUE)`,
+          [adminUsername, adminEmail, hash]
+        );
+        console.log(`Bootstrapped super_admin account for ${adminEmail}.`);
+      }
+    }
+
+    await client.query('COMMIT');
+    console.log('Database schema & RBAC migration completed successfully.');
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Migration failed:', err);
     throw err;
-
   } finally {
     client.release();
   }

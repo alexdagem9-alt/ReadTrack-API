@@ -2,6 +2,8 @@ import bcrypt from 'bcrypt';
 import pool from '../config/db.js';
 
 const VALID_ROLES = ['user', 'admin', 'super_admin'];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_PG_INT = 2147483647;
 
 async function recordAudit(actorId, action, targetType, targetId, details = {}) {
   try {
@@ -67,12 +69,14 @@ export const getAdminOverview = async (req, res) => {
 // GET /api/admin/users (admin, super_admin)
 export const getAllUsers = async (req, res) => {
   try {
-    const { search = '', role = '', status = '' } = req.query;
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const role = typeof req.query.role === 'string' ? req.query.role : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
     const conditions = [];
     const params = [];
 
-    if (search.trim()) {
-      params.push(`%${search.trim()}%`);
+    if (rawSearch) {
+      params.push(`%${rawSearch}%`);
       conditions.push(`(u.username ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
     }
     if (VALID_ROLES.includes(role)) {
@@ -121,19 +125,32 @@ export const getAllUsers = async (req, res) => {
 // POST /api/admin/users (super_admin only)
 export const createUserBySuperAdmin = async (req, res) => {
   try {
-    const { username, email, password, role = 'user', is_active = true } = req.body;
+    const { username, email, password, role = 'user', is_active = true } = req.body || {};
 
-    if (!username || !email || !password) {
+    if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({ message: 'Username, email, and password are required.' });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ message: 'Password must be at least 8 characters.' });
+
+    const cleanUsername = username.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanUsername || !cleanEmail || !password) {
+      return res.status(400).json({ message: 'Username, email, and password are required.' });
+    }
+    if (cleanUsername.length > 50) {
+      return res.status(400).json({ message: 'Username must be 50 characters or fewer.' });
+    }
+    if (!EMAIL_RE.test(cleanEmail) || cleanEmail.length > 255) {
+      return res.status(400).json({ message: 'Valid email address is required.' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ message: 'Password must be between 8 and 128 characters.' });
     }
     if (!VALID_ROLES.includes(role)) {
       return res.status(400).json({ message: 'Invalid role specified.' });
     }
 
-    const existing = await pool.query('SELECT id FROM users WHERE email = $1', [email.trim()]);
+    const existing = await pool.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [cleanEmail]);
     if (existing.rows.length > 0) {
       return res.status(409).json({ message: 'Email already exists' });
     }
@@ -143,7 +160,7 @@ export const createUserBySuperAdmin = async (req, res) => {
       `INSERT INTO users (username, email, password_hash, role, is_active)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, username, email, role, is_active, created_at`,
-      [username.trim(), email.trim(), hash, role, Boolean(is_active)]
+      [cleanUsername, cleanEmail, hash, role, Boolean(is_active)]
     );
 
     const user = created.rows[0];
@@ -157,6 +174,9 @@ export const createUserBySuperAdmin = async (req, res) => {
       user,
     });
   } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({ message: 'Email already exists' });
+    }
     console.error('Super admin create user error:', error);
     return res.status(500).json({ message: 'Internal server error' });
   }
@@ -166,9 +186,9 @@ export const createUserBySuperAdmin = async (req, res) => {
 export const updateUserRole = async (req, res) => {
   try {
     const targetId = Number.parseInt(req.params.id, 10);
-    const { role } = req.body;
+    const { role } = req.body || {};
 
-    if (!Number.isInteger(targetId)) {
+    if (!Number.isInteger(targetId) || targetId <= 0 || targetId > MAX_PG_INT) {
       return res.status(400).json({ message: 'Invalid user ID.' });
     }
     if (!VALID_ROLES.includes(role)) {
@@ -221,9 +241,9 @@ export const updateUserRole = async (req, res) => {
 export const updateUserStatus = async (req, res) => {
   try {
     const targetId = Number.parseInt(req.params.id, 10);
-    const { is_active } = req.body;
+    const { is_active } = req.body || {};
 
-    if (!Number.isInteger(targetId)) {
+    if (!Number.isInteger(targetId) || targetId <= 0 || targetId > MAX_PG_INT) {
       return res.status(400).json({ message: 'Invalid user ID.' });
     }
     if (typeof is_active !== 'boolean') {
@@ -281,7 +301,7 @@ export const updateUserStatus = async (req, res) => {
 export const deleteUserBySuperAdmin = async (req, res) => {
   try {
     const targetId = Number.parseInt(req.params.id, 10);
-    if (!Number.isInteger(targetId)) {
+    if (!Number.isInteger(targetId) || targetId <= 0 || targetId > MAX_PG_INT) {
       return res.status(400).json({ message: 'Invalid user ID.' });
     }
     if (targetId === req.user.id) {
@@ -321,12 +341,12 @@ export const deleteUserBySuperAdmin = async (req, res) => {
 // GET /api/admin/books (admin, super_admin)
 export const getAllBooksAdmin = async (req, res) => {
   try {
-    const { search = '' } = req.query;
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     const params = [];
     let whereClause = '';
 
-    if (search.trim()) {
-      params.push(`%${search.trim()}%`);
+    if (rawSearch) {
+      params.push(`%${rawSearch}%`);
       whereClause = `WHERE b.title ILIKE $1 OR b.author ILIKE $1 OR u.username ILIKE $1 OR u.email ILIKE $1`;
     }
 
@@ -365,7 +385,7 @@ export const getAllBooksAdmin = async (req, res) => {
 export const deleteBookAdmin = async (req, res) => {
   try {
     const bookId = Number.parseInt(req.params.id, 10);
-    if (!Number.isInteger(bookId)) {
+    if (!Number.isInteger(bookId) || bookId <= 0 || bookId > MAX_PG_INT) {
       return res.status(400).json({ message: 'Invalid book ID.' });
     }
 
@@ -426,7 +446,7 @@ export const getAllProgressAdmin = async (req, res) => {
 export const deleteProgressAdmin = async (req, res) => {
   try {
     const progressId = Number.parseInt(req.params.id, 10);
-    if (!Number.isInteger(progressId)) {
+    if (!Number.isInteger(progressId) || progressId <= 0 || progressId > MAX_PG_INT) {
       return res.status(400).json({ message: 'Invalid reading progress ID.' });
     }
 
@@ -478,7 +498,7 @@ export const getServicesConfig = async (req, res) => {
 export const toggleServiceConfig = async (req, res) => {
   try {
     const { key } = req.params;
-    const { is_enabled } = req.body;
+    const { is_enabled } = req.body || {};
 
     if (typeof is_enabled !== 'boolean') {
       return res.status(400).json({ message: 'is_enabled must be a boolean.' });
@@ -545,14 +565,26 @@ export const getAuditLogs = async (req, res) => {
 // GET /api/admin/system (super_admin only)
 export const getSystemStats = async (req, res) => {
   try {
-    const [dbInfo, tableCounts, services] = await Promise.all([
-      pool.query(`
+    const dbMetaQuery = pool
+      .query(`
         SELECT
           version() AS pg_version,
           current_database() AS database_name,
           pg_size_pretty(pg_database_size(current_database())) AS database_size,
           NOW() AS server_time
-      `),
+      `)
+      .catch(() =>
+        pool.query(`
+          SELECT
+            version() AS pg_version,
+            current_database() AS database_name,
+            'restricted' AS database_size,
+            NOW() AS server_time
+        `)
+      );
+
+    const [dbInfo, tableCounts, services] = await Promise.all([
+      dbMetaQuery,
       pool.query(`
         SELECT
           (SELECT COUNT(*)::int FROM users) AS users_rows,
