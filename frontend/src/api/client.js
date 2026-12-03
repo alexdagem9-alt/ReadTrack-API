@@ -1,10 +1,21 @@
 // API client strictly aligned with ReadTrack API endpoints, payloads, RBAC, and status codes.
 
-const rawBaseUrl = import.meta.env.VITE_API_BASE_URL;
+const rawBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').trim();
 if (import.meta.env.PROD && !rawBaseUrl) {
   console.warn('VITE_API_BASE_URL is not configured; falling back to http://localhost:3000');
 }
-const BASE_URL = (rawBaseUrl || 'http://localhost:3000').trim().replace(/\/+$/, '');
+
+function normalizeApiBase(value) {
+  if (!value) return 'http://localhost:3000';
+  let url = value.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(url)) {
+    const scheme = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url) ? 'http://' : 'https://';
+    url = `${scheme}${url}`;
+  }
+  return url.replace(/\/api$/i, '');
+}
+
+const BASE_URL = normalizeApiBase(rawBaseUrl);
 const REQUEST_TIMEOUT_MS = 45000;
 const TOKEN_KEY = 'readtrack.jwt';
 const USER_KEY = 'readtrack.user';
