@@ -7,6 +7,11 @@ import userRoutes from './routes/userRoutes.js';
 import bookRoutes from './routes/bookRoutes.js';
 import readingProgressRoutes from './routes/readingProgressRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import catalogRoutes from './routes/catalogRoutes.js';
+import libraryRoutes from './routes/libraryRoutes.js';
+import readingSessionRoutes from './routes/readingSessionRoutes.js';
+import bookmarkRoutes from './routes/bookmarkRoutes.js';
+import analyticsRoutes from './routes/analyticsRoutes.js';
 import { generalLimiter } from './middleware/rateLimiter.js';
 
 // Load environment variables
@@ -111,6 +116,11 @@ app.use('/api/users', userRoutes);
 app.use('/api/books', bookRoutes);
 app.use('/api/reading-progress', readingProgressRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/catalog', catalogRoutes);
+app.use('/api/library', libraryRoutes);
+app.use('/api/reading-sessions', readingSessionRoutes);
+app.use('/api/bookmarks', bookmarkRoutes);
+app.use('/api/analytics', analyticsRoutes);
 
 // 404 JSON HANDLER
 app.use((req, res) => {

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { bookApi, progressApi } from '../api/client.js';
+import { bookApi, libraryApi, progressApi } from '../api/client.js';
 import { useAuth } from './AuthContext.jsx';
 import { enrichBooks } from '../utils/books.js';
 
@@ -9,6 +9,7 @@ export function DataProvider({ children }) {
   const { isAuthed } = useAuth();
   const [books, setBooks] = useState([]);
   const [progress, setProgress] = useState([]);
+  const [shelfItems, setShelfItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
@@ -17,12 +18,14 @@ export function DataProvider({ children }) {
     setLoading(true);
     setError(null);
     try {
-      const [booksRes, progressRes] = await Promise.all([
+      const [booksRes, progressRes, shelfRes] = await Promise.all([
         bookApi.list(),
         progressApi.list(),
+        libraryApi.list().catch(() => []),
       ]);
       setBooks(booksRes);
       setProgress(progressRes);
+      setShelfItems(shelfRes);
     } catch (err) {
       setError(err);
     } finally {
@@ -36,6 +39,7 @@ export function DataProvider({ children }) {
     } else {
       setBooks([]);
       setProgress([]);
+      setShelfItems([]);
       setError(null);
     }
   }, [isAuthed, reload]);
@@ -83,11 +87,41 @@ export function DataProvider({ children }) {
     [books]
   );
 
+  const saveToShelf = useCallback(async (payload) => {
+    const item = await libraryApi.save(payload);
+    if (item) {
+      setShelfItems((prev) => {
+        const idx = prev.findIndex((s) => String(s.id) === String(item.id));
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = item;
+          return next;
+        }
+        return [item, ...prev];
+      });
+    }
+    return item;
+  }, []);
+
+  const updateShelfItem = useCallback(async (id, payload) => {
+    const item = await libraryApi.update(id, payload);
+    if (item) {
+      setShelfItems((prev) => prev.map((s) => (String(s.id) === String(id) ? item : s)));
+    }
+    return item;
+  }, []);
+
+  const removeFromShelf = useCallback(async (id) => {
+    await libraryApi.remove(id);
+    setShelfItems((prev) => prev.filter((s) => String(s.id) !== String(id)));
+  }, []);
+
   const value = useMemo(
     () => ({
       books: enrichedBooks,
       rawBooks: books,
       progress,
+      shelfItems,
       loading,
       error,
       reload,
@@ -95,12 +129,29 @@ export function DataProvider({ children }) {
       editBook,
       deleteBook,
       logProgress,
+      saveToShelf,
+      updateShelfItem,
+      removeFromShelf,
     }),
-    [enrichedBooks, books, progress, loading, error, reload, addBook, editBook, deleteBook, logProgress]
+    [
+      enrichedBooks,
+      books,
+      progress,
+      shelfItems,
+      loading,
+      error,
+      reload,
+      addBook,
+      editBook,
+      deleteBook,
+      logProgress,
+      saveToShelf,
+      updateShelfItem,
+      removeFromShelf,
+    ]
   );
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>;
 }
 
 export const useData = () => useContext(DataContext);
-

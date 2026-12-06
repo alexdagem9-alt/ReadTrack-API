@@ -14,6 +14,9 @@ import {
   toggleServiceConfig,
   getAuditLogs,
   getSystemStats,
+  getCatalogAdmin,
+  moderateCatalogBook,
+  getProviderHealthAdmin,
 } from '../controllers/adminController.js';
 import { authenticateToken, requireRole } from '../middleware/auth.js';
 
@@ -32,6 +35,9 @@ router.get('/progress', getAllProgressAdmin);
 router.delete('/progress/:id', deleteProgressAdmin);
 router.get('/services', getServicesConfig);
 router.get('/audit-logs', getAuditLogs);
+router.get('/catalog', getCatalogAdmin);
+router.patch('/catalog/:id/moderate', moderateCatalogBook);
+router.get('/providers/health', getProviderHealthAdmin);
 
 // Super Admin exclusive capabilities
 router.post('/users', requireRole('super_admin'), createUserBySuperAdmin);

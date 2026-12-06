@@ -1,7 +1,11 @@
 import bcrypt from 'bcrypt';
 import pool from '../config/db.js';
+import { runProviderHealthChecks } from '../services/catalogService.js';
+import { READING_ACCESS } from '../utils/rightsClassifier.js';
+import { sanitizePlainText } from '../utils/urlSecurity.js';
 
 const VALID_ROLES = ['user', 'admin', 'super_admin'];
+const VALID_READING_ACCESS = new Set(Object.values(READING_ACCESS));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_PG_INT = 2147483647;
 
@@ -20,7 +24,7 @@ async function recordAudit(actorId, action, targetType, targetId, details = {}) 
 // GET /api/admin/overview (admin, super_admin)
 export const getAdminOverview = async (req, res) => {
   try {
-    const [usersAgg, booksAgg, progressAgg, servicesAgg] = await Promise.all([
+    const [usersAgg, booksAgg, progressAgg, servicesAgg, catalogAgg, platformAgg] = await Promise.all([
       pool.query(`
         SELECT
           COUNT(*)::int AS total,
@@ -52,6 +56,23 @@ export const getAdminOverview = async (req, res) => {
           BOOL_OR(service_key = 'maintenance_mode' AND is_enabled = TRUE) AS maintenance_mode
         FROM services_config
       `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_catalog,
+          COUNT(*) FILTER (WHERE rights_verified = TRUE AND reading_access IN ('verified_public_domain', 'openly_licensed', 'authorized_full_text'))::int AS readable_catalog,
+          COUNT(*) FILTER (WHERE is_featured = TRUE)::int AS featured_catalog,
+          COUNT(*) FILTER (WHERE is_hidden = TRUE)::int AS hidden_catalog,
+          COUNT(*) FILTER (WHERE source = 'gutenberg')::int AS gutenberg_count,
+          COUNT(*) FILTER (WHERE source = 'open_library')::int AS open_library_count
+        FROM catalog_books
+      `),
+      pool.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM user_library) AS shelf_entries,
+          (SELECT COUNT(*)::int FROM reading_sessions) AS digital_sessions,
+          (SELECT COALESCE(SUM(duration_seconds), 0)::int FROM reading_sessions) AS total_reading_seconds,
+          (SELECT COUNT(*)::int FROM bookmarks) AS bookmarks_count
+      `),
     ]);
 
     return res.status(200).json({
@@ -59,6 +80,8 @@ export const getAdminOverview = async (req, res) => {
       books: booksAgg.rows[0],
       progress: progressAgg.rows[0],
       services: servicesAgg.rows[0],
+      catalog: catalogAgg.rows[0],
+      digital_platform: platformAgg.rows[0],
     });
   } catch (error) {
     console.error('Admin overview error:', error);
@@ -591,7 +614,12 @@ export const getSystemStats = async (req, res) => {
           (SELECT COUNT(*)::int FROM books) AS books_rows,
           (SELECT COUNT(*)::int FROM reading_progress) AS reading_progress_rows,
           (SELECT COUNT(*)::int FROM services_config) AS services_rows,
-          (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs_rows
+          (SELECT COUNT(*)::int FROM audit_logs) AS audit_logs_rows,
+          (SELECT COUNT(*)::int FROM catalog_books) AS catalog_books_rows,
+          (SELECT COUNT(*)::int FROM user_library) AS user_library_rows,
+          (SELECT COUNT(*)::int FROM reading_sessions) AS reading_sessions_rows,
+          (SELECT COUNT(*)::int FROM bookmarks) AS bookmarks_rows,
+          (SELECT COUNT(*)::int FROM book_provider_cache) AS book_provider_cache_rows
       `),
       pool.query('SELECT service_key, display_name, is_enabled, updated_at FROM services_config ORDER BY service_key'),
     ]);
@@ -614,6 +642,182 @@ export const getSystemStats = async (req, res) => {
     });
   } catch (error) {
     console.error('Get system stats error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/catalog (admin, super_admin)
+export const getCatalogAdmin = async (req, res) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : '';
+    const source = typeof req.query.source === 'string' ? req.query.source.trim() : '';
+    const access = typeof req.query.access === 'string' ? req.query.access.trim() : '';
+    const visibility = typeof req.query.visibility === 'string' ? req.query.visibility.trim() : '';
+
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      params.push(`%${search}%`);
+      conditions.push(`(cb.title ILIKE $${params.length} OR cb.authors::text ILIKE $${params.length} OR cb.source_id ILIKE $${params.length})`);
+    }
+    if (source && source !== 'all') {
+      params.push(source);
+      conditions.push(`cb.source = $${params.length}`);
+    }
+    if (access && VALID_READING_ACCESS.has(access)) {
+      params.push(access);
+      conditions.push(`cb.reading_access = $${params.length}`);
+    }
+    if (visibility === 'featured') conditions.push('cb.is_featured = TRUE');
+    if (visibility === 'hidden') conditions.push('cb.is_hidden = TRUE');
+    if (visibility === 'visible') conditions.push('cb.is_hidden = FALSE');
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await pool.query(
+      `SELECT
+        cb.*,
+        u.username AS moderated_by_username,
+        (SELECT COUNT(*)::int FROM user_library ul WHERE ul.catalog_book_id = cb.id) AS saves_count
+       FROM catalog_books cb
+       LEFT JOIN users u ON u.id = cb.moderated_by
+       ${whereClause}
+       ORDER BY cb.is_featured DESC, cb.updated_at DESC, cb.id DESC
+       LIMIT 100`,
+      params
+    );
+
+    return res.status(200).json({
+      count: result.rows.length,
+      books: result.rows,
+    });
+  } catch (error) {
+    console.error('Admin get catalog error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// PATCH /api/admin/catalog/:id/moderate (admin: feature/hide; super_admin: feature/hide + rights override)
+export const moderateCatalogBook = async (req, res) => {
+  try {
+    const bookId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(bookId) || bookId <= 0 || bookId > MAX_PG_INT) {
+      return res.status(400).json({ message: 'Invalid catalog book ID.' });
+    }
+
+    const {
+      is_featured,
+      is_hidden,
+      rights_verified,
+      reading_access,
+      copyright_status,
+      license_type,
+      attribution,
+      download_allowed,
+    } = req.body || {};
+
+    const touchingRights =
+      rights_verified !== undefined ||
+      reading_access !== undefined ||
+      copyright_status !== undefined ||
+      license_type !== undefined ||
+      attribution !== undefined ||
+      download_allowed !== undefined;
+
+    if (touchingRights && req.user.role !== 'super_admin') {
+      return res.status(403).json({
+        message: 'Only a Super Admin can modify verified copyright or reading access classifications.',
+      });
+    }
+
+    if (reading_access !== undefined && !VALID_READING_ACCESS.has(reading_access)) {
+      return res.status(400).json({ message: 'Invalid reading_access value.' });
+    }
+
+    const existingRes = await pool.query('SELECT * FROM catalog_books WHERE id = $1', [bookId]);
+    if (existingRes.rows.length === 0) {
+      return res.status(404).json({ message: 'Catalog book not found.' });
+    }
+
+    const cur = existingRes.rows[0];
+    const nextFeatured = typeof is_featured === 'boolean' ? is_featured : cur.is_featured;
+    const nextHidden = typeof is_hidden === 'boolean' ? is_hidden : cur.is_hidden;
+    const nextRightsVerified = typeof rights_verified === 'boolean' ? rights_verified : cur.rights_verified;
+    const nextReadingAccess = reading_access !== undefined ? reading_access : cur.reading_access;
+    const nextCopyright = copyright_status !== undefined ? sanitizePlainText(String(copyright_status), 60) : cur.copyright_status;
+    const nextLicense = license_type !== undefined ? sanitizePlainText(String(license_type), 120) : cur.license_type;
+    const nextAttribution = attribution !== undefined ? sanitizePlainText(String(attribution), 500) : cur.attribution;
+    const nextDownloadAllowed = typeof download_allowed === 'boolean' ? download_allowed : cur.download_allowed;
+
+    const updated = await pool.query(
+      `UPDATE catalog_books
+       SET is_featured = $1,
+           is_hidden = $2,
+           rights_verified = $3,
+           reading_access = $4,
+           copyright_status = $5,
+           license_type = $6,
+           attribution = $7,
+           download_allowed = $8,
+           moderated_by = $9,
+           moderated_at = CURRENT_TIMESTAMP,
+           rights_checked_at = CASE WHEN $10 THEN CURRENT_TIMESTAMP ELSE rights_checked_at END,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $11
+       RETURNING *`,
+      [
+        nextFeatured,
+        nextHidden,
+        nextRightsVerified,
+        nextReadingAccess,
+        nextCopyright,
+        nextLicense,
+        nextAttribution,
+        nextDownloadAllowed,
+        req.user.id,
+        touchingRights,
+        bookId,
+      ]
+    );
+
+    await recordAudit(req.user.id, 'CATALOG_BOOK_MODERATED', 'catalog_book', bookId, {
+      title: cur.title,
+      is_featured: nextFeatured,
+      is_hidden: nextHidden,
+      reading_access: nextReadingAccess,
+      rights_verified: nextRightsVerified,
+    });
+
+    return res.status(200).json({
+      message: 'Catalog entry updated',
+      book: updated.rows[0],
+    });
+  } catch (error) {
+    console.error('Moderate catalog book error:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// GET /api/admin/providers/health (admin, super_admin)
+export const getProviderHealthAdmin = async (req, res) => {
+  try {
+    const [health, cacheStats] = await Promise.all([
+      runProviderHealthChecks(),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_entries,
+          COUNT(*) FILTER (WHERE expires_at > NOW())::int AS active_entries,
+          COALESCE(SUM(hit_count), 0)::int AS total_hits
+        FROM book_provider_cache
+      `),
+    ]);
+
+    return res.status(200).json({
+      ...health,
+      cache: cacheStats.rows[0],
+    });
+  } catch (error) {
+    console.error('Get provider health error:', error);
     return res.status(500).json({ message: 'Internal server error' });
   }
 };

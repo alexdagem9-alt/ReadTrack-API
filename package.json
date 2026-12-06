@@ -10,7 +10,9 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "db:migrate": "node src/database/migrate.js"
+    "db:migrate": "node src/database/migrate.js",
+    "db:rollback": "node src/database/rollback.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.js"
   },
   "keywords": [
     "readtrack",

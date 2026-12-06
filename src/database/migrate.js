@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import bcrypt from 'bcrypt';
 import pool from '../config/db.js';
+import { up as applyDigitalLibraryUpgrade } from './migrations/002_digital_library_upgrade.js';
 
 export async function runMigrations() {
   const client = await pool.connect();
@@ -133,6 +134,9 @@ export async function runMigrations() {
         console.log(`Bootstrapped super_admin account for ${adminEmail}.`);
       }
     }
+
+    // 9. Apply Phase 2+ digital library schema extensions (non-destructive, idempotent)
+    await applyDigitalLibraryUpgrade(client);
 
     await client.query('COMMIT');
     console.log('Database schema & RBAC migration completed successfully.');

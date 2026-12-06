@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { useI18n } from '../i18n/I18nContext.jsx';
 import { formatApiError } from '../utils/books.js';
+import { AccessBadge, SourceLabel } from '../components/AccessBadge.jsx';
 import Modal from '../components/Modal.jsx';
 import {
   BookIcon,
@@ -11,6 +12,7 @@ import {
   PlusIcon,
   ServerIcon,
   ShieldIcon,
+  StarIcon,
   TrashIcon,
   UsersIcon,
 } from '../components/Icons.jsx';
@@ -50,6 +52,23 @@ export default function AdminPortalPage({ mode = 'admin' }) {
   const [deletingUser, setDeletingUser] = useState(null);
   const [busyAction, setBusyAction] = useState(false);
 
+  // Catalog & Providers
+  const [catalogBooks, setCatalogBooks] = useState([]);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogSource, setCatalogSource] = useState('all');
+  const [catalogAccess, setCatalogAccess] = useState('all');
+  const [catalogVisibility, setCatalogVisibility] = useState('all');
+  const [editingRights, setEditingRights] = useState(null);
+  const [rightsForm, setRightsForm] = useState({
+    reading_access: 'metadata_only',
+    rights_verified: false,
+    license_type: '',
+    attribution: '',
+    download_allowed: false,
+  });
+  const [providerHealth, setProviderHealth] = useState(null);
+  const [healthBusy, setHealthBusy] = useState(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -61,25 +80,32 @@ export default function AdminPortalPage({ mode = 'admin' }) {
         adminApi.progress(),
         adminApi.services(),
         adminApi.auditLogs(60),
+        adminApi.catalog({
+          search: catalogSearch,
+          source: catalogSource,
+          access: catalogAccess,
+          visibility: catalogVisibility,
+        }),
       ];
       if (isSuperAdmin) {
         promises.push(adminApi.system());
       }
 
-      const [ov, uRes, bRes, pRes, sRes, aRes, sysRes] = await Promise.all(promises);
+      const [ov, uRes, bRes, pRes, sRes, aRes, catRes, sysRes] = await Promise.all(promises);
       setOverview(ov);
       setUsers(uRes?.users || []);
       setBooks(bRes?.books || []);
       setProgress(pRes?.progress || []);
       setServices(sRes?.services || []);
       setAuditLogs(aRes?.logs || []);
+      setCatalogBooks(catRes?.books || []);
       if (sysRes) setSystemStats(sysRes);
     } catch (err) {
       setError(formatApiError(err, t));
     } finally {
       setLoading(false);
     }
-  }, [userSearch, roleFilter, statusFilter, bookSearch, isSuperAdmin, t]);
+  }, [userSearch, roleFilter, statusFilter, bookSearch, catalogSearch, catalogSource, catalogAccess, catalogVisibility, isSuperAdmin, t]);
 
   useEffect(() => {
     loadAll();
@@ -175,8 +201,48 @@ export default function AdminPortalPage({ mode = 'admin' }) {
     }
   }
 
+  async function handleModerateCatalog(book, payload) {
+    try {
+      await adminApi.moderateCatalog(book.id, payload);
+      toast.success(t('portal.catalogUpdated'));
+      await loadAll();
+    } catch (err) {
+      toast.error(formatApiError(err, t));
+    }
+  }
+
+  async function handleSaveRights(e) {
+    e.preventDefault();
+    if (!editingRights) return;
+    setBusyAction(true);
+    try {
+      await adminApi.moderateCatalog(editingRights.id, rightsForm);
+      toast.success(t('portal.catalogUpdated'));
+      setEditingRights(null);
+      await loadAll();
+    } catch (err) {
+      toast.error(formatApiError(err, t));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleCheckProviders() {
+    setHealthBusy(true);
+    try {
+      const res = await adminApi.providerHealth();
+      setProviderHealth(res);
+    } catch (err) {
+      toast.error(formatApiError(err, t));
+    } finally {
+      setHealthBusy(false);
+    }
+  }
+
   const tabs = [
     { key: 'overview', label: t('portal.tabOverview') },
+    { key: 'catalog', label: `${t('portal.tabCatalog')} (${catalogBooks.length})` },
+    { key: 'providers', label: t('portal.tabProviders') },
     { key: 'users', label: `${t('portal.tabUsers')} (${users.length})` },
     { key: 'books', label: `${t('portal.tabBooks')} (${books.length})` },
     { key: 'progress', label: `${t('portal.tabProgress')} (${progress.length})` },
@@ -288,6 +354,26 @@ export default function AdminPortalPage({ mode = 'admin' }) {
                 {overview.services.maintenance_mode ? t('portal.maintenanceOn') : 'Normal operation'}
               </div>
             </div>
+
+            {overview.catalog && (
+              <div className="stat-card">
+                <div className="stat-label"><BookIcon size={15} /> Digital Catalog</div>
+                <div className="stat-value tabular">{formatNumber(overview.catalog.total_catalog)}</div>
+                <div className="field-hint tabular">
+                  Readable: {formatNumber(overview.catalog.readable_catalog)} · Featured: {formatNumber(overview.catalog.featured_catalog)}
+                </div>
+              </div>
+            )}
+
+            {overview.digital_platform && (
+              <div className="stat-card">
+                <div className="stat-label"><HistoryIcon size={15} /> Digital Reading</div>
+                <div className="stat-value tabular">{formatNumber(overview.digital_platform.digital_sessions)}</div>
+                <div className="field-hint tabular">
+                  Shelf saves: {formatNumber(overview.digital_platform.shelf_entries)} · Bookmarks: {formatNumber(overview.digital_platform.bookmarks_count)}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="two-col">
@@ -341,6 +427,182 @@ export default function AdminPortalPage({ mode = 'admin' }) {
             </section>
           </div>
         </>
+      )}
+
+      {tab === 'catalog' && (
+        <section className="card">
+          <div className="toolbar">
+            <input
+              className="input"
+              style={{ maxWidth: 240 }}
+              placeholder={t('lib.searchPlaceholder')}
+              value={catalogSearch}
+              onChange={(e) => setCatalogSearch(e.target.value)}
+            />
+            <select className="select" style={{ width: 'auto' }} value={catalogSource} onChange={(e) => setCatalogSource(e.target.value)}>
+              <option value="all">{t('discover.allSources')}</option>
+              <option value="gutenberg">Project Gutenberg</option>
+              <option value="open_library">Open Library</option>
+            </select>
+            <select className="select" style={{ width: 'auto' }} value={catalogAccess} onChange={(e) => setCatalogAccess(e.target.value)}>
+              <option value="all">{t('discover.allAccess')}</option>
+              <option value="verified_public_domain">verified_public_domain</option>
+              <option value="openly_licensed">openly_licensed</option>
+              <option value="authorized_full_text">authorized_full_text</option>
+              <option value="external_preview">external_preview</option>
+              <option value="metadata_only">metadata_only</option>
+              <option value="restricted">restricted</option>
+            </select>
+            <select className="select" style={{ width: 'auto' }} value={catalogVisibility} onChange={(e) => setCatalogVisibility(e.target.value)}>
+              <option value="all">All Visibility</option>
+              <option value="visible">Visible</option>
+              <option value="featured">Featured</option>
+              <option value="hidden">Hidden</option>
+            </select>
+          </div>
+
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{t('bookModal.titleLabel')}</th>
+                  <th>Source</th>
+                  <th>Rights</th>
+                  <th style={{ textAlign: 'end' }}>Saves</th>
+                  <th style={{ textAlign: 'end' }}>{t('portal.colActions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {catalogBooks.map((cb) => (
+                  <tr key={cb.id}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>
+                        {cb.title}{' '}
+                        {cb.is_featured && <span className="badge badge-accent">Featured</span>}{' '}
+                        {cb.is_hidden && <span className="badge badge-danger">Hidden</span>}
+                      </div>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--ink-soft)' }}>
+                        {Array.isArray(cb.authors) ? cb.authors.map((a) => a.name).join(', ') : ''}
+                      </div>
+                    </td>
+                    <td>
+                      <SourceLabel source={cb.source} />
+                      <div style={{ fontSize: '0.75rem', color: 'var(--ink-soft)' }}>#{cb.source_id}</div>
+                    </td>
+                    <td>
+                      <AccessBadge access={cb.reading_access} />
+                      <div style={{ fontSize: '0.74rem', color: 'var(--ink-soft)', marginTop: 2 }}>
+                        {cb.copyright_status}
+                      </div>
+                    </td>
+                    <td style={{ textAlign: 'end' }} className="tabular">{formatNumber(cb.saves_count || 0)}</td>
+                    <td style={{ textAlign: 'end' }}>
+                      <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          onClick={() => handleModerateCatalog(cb, { is_featured: !cb.is_featured })}
+                        >
+                          <StarIcon size={13} />
+                          <span>{cb.is_featured ? t('portal.unfeatureBtn') : t('portal.featureBtn')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${cb.is_hidden ? 'btn-primary' : 'btn-outline'}`}
+                          onClick={() => handleModerateCatalog(cb, { is_hidden: !cb.is_hidden })}
+                        >
+                          {cb.is_hidden ? t('portal.unhideBtn') : t('portal.hideBtn')}
+                        </button>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => {
+                              setEditingRights(cb);
+                              setRightsForm({
+                                reading_access: cb.reading_access || 'metadata_only',
+                                rights_verified: Boolean(cb.rights_verified),
+                                license_type: cb.license_type || '',
+                                attribution: cb.attribution || '',
+                                download_allowed: Boolean(cb.download_allowed),
+                              });
+                            }}
+                          >
+                            {t('portal.reviewRights')}
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === 'providers' && (
+        <div style={{ display: 'grid', gap: 20 }}>
+          <section className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <h2 className="section-title" style={{ margin: 0 }}>{t('portal.tabProviders')}</h2>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleCheckProviders} disabled={healthBusy}>
+                {healthBusy && <span className="spinner" />}
+                <span>{t('portal.checkProviders')}</span>
+              </button>
+            </div>
+
+            {!providerHealth ? (
+              <p style={{ margin: 0, color: 'var(--ink-soft)' }}>
+                Click "{t('portal.checkProviders')}" to test live Project Gutenberg and Open Library API connectivity and view cache hit metrics.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: 16 }}>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Provider</th>
+                        <th>Status</th>
+                        <th style={{ textAlign: 'end' }}>Latency</th>
+                        <th>Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {providerHealth.checks.map((c) => (
+                        <tr key={c.provider}>
+                          <td style={{ fontWeight: 600 }}><SourceLabel source={c.provider} /></td>
+                          <td>
+                            <span className={`badge ${c.ok ? 'badge-ok' : 'badge-danger'}`}>
+                              {c.ok ? 'Healthy' : 'Degraded'}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'end' }} className="tabular">{c.latencyMs} ms</td>
+                          <td style={{ fontSize: '0.82rem', color: 'var(--ink-soft)' }}>
+                            {c.error || `HTTP ${c.statusCode}`}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {providerHealth.cache && (
+                  <div className="stats-grid" style={{ marginBottom: 0 }}>
+                    <div className="stat-card">
+                      <div className="stat-label">Active Cache Entries</div>
+                      <div className="stat-value tabular">{formatNumber(providerHealth.cache.active_entries)}</div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-label">Total Cache Hits</div>
+                      <div className="stat-value tabular">{formatNumber(providerHealth.cache.total_hits)}</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {tab === 'users' && (
@@ -786,6 +1048,81 @@ export default function AdminPortalPage({ mode = 'admin' }) {
               <span>{t('portal.deleteUser')}</span>
             </button>
           </div>
+        </Modal>
+      )}
+
+      {editingRights && (
+        <Modal title={`${t('portal.reviewRights')}: ${editingRights.title}`} onClose={() => setEditingRights(null)}>
+          <form onSubmit={handleSaveRights}>
+            <div className="field">
+              <label className="field-label" htmlFor="rg-access">{t('rights.accessLabel')}</label>
+              <select
+                id="rg-access"
+                className="select"
+                value={rightsForm.reading_access}
+                onChange={(e) => setRightsForm((p) => ({ ...p, reading_access: e.target.value }))}
+              >
+                <option value="verified_public_domain">verified_public_domain</option>
+                <option value="openly_licensed">openly_licensed</option>
+                <option value="authorized_full_text">authorized_full_text</option>
+                <option value="external_preview">external_preview</option>
+                <option value="metadata_only">metadata_only</option>
+                <option value="restricted">restricted</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={rightsForm.rights_verified}
+                  onChange={(e) => setRightsForm((p) => ({ ...p, rights_verified: e.target.checked }))}
+                />
+                <span>Rights verified for internal reading</span>
+              </label>
+            </div>
+
+            <div className="field">
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={rightsForm.download_allowed}
+                  onChange={(e) => setRightsForm((p) => ({ ...p, download_allowed: e.target.checked }))}
+                />
+                <span>Download allowed</span>
+              </label>
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="rg-lic">{t('rights.licenseLabel')}</label>
+              <input
+                id="rg-lic"
+                className="input"
+                value={rightsForm.license_type}
+                onChange={(e) => setRightsForm((p) => ({ ...p, license_type: e.target.value }))}
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="rg-attr">Attribution</label>
+              <input
+                id="rg-attr"
+                className="input"
+                value={rightsForm.attribution}
+                onChange={(e) => setRightsForm((p) => ({ ...p, attribution: e.target.value }))}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>
+              <button type="button" className="btn btn-outline" onClick={() => setEditingRights(null)}>
+                {t('common.cancel')}
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={busyAction}>
+                {busyAction && <span className="spinner" />}
+                <span>{t('common.save')}</span>
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
     </>

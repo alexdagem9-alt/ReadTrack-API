@@ -203,6 +203,153 @@ export const progressApi = {
   },
 };
 
+export const catalogApi = {
+  search: ({
+    q = '',
+    author = '',
+    subject = '',
+    language = '',
+    source = 'all',
+    access = 'all',
+    page = 1,
+    limit = 20,
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set('q', q);
+    if (author) qs.set('author', author);
+    if (subject) qs.set('subject', subject);
+    if (language) qs.set('language', language);
+    if (source && source !== 'all') qs.set('source', source);
+    if (access && access !== 'all') qs.set('access', access);
+    qs.set('page', String(page));
+    qs.set('limit', String(limit));
+    return request(`/api/catalog/search?${qs.toString()}`);
+  },
+
+  book: (id) => request(`/api/catalog/books/${id}`),
+
+  categories: () => request('/api/catalog/categories'),
+
+  featured: (limit = 12) => request(`/api/catalog/featured?limit=${limit}`),
+
+  fetchContentBuffer: async (catalogBookId, format = 'epub') => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    const headers = {};
+    const token = tokenStore.get();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    let res;
+    try {
+      res = await fetch(
+        `${BASE_URL}/api/catalog/books/${catalogBookId}/content?format=${encodeURIComponent(format)}`,
+        { headers, signal: controller.signal }
+      );
+    } catch {
+      clearTimeout(timer);
+      throw new ApiError('Network error while loading book file', 0, 'NETWORK');
+    }
+    clearTimeout(timer);
+
+    if (res.status === 401) {
+      tokenStore.clear();
+      window.dispatchEvent(new Event('readtrack:unauthorized'));
+      throw new ApiError('Unauthorized', 401, 'UNAUTHORIZED');
+    }
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new ApiError(
+        errJson?.message || `HTTP ${res.status}`,
+        res.status,
+        errJson?.code || (res.status === 403 ? 'FORBIDDEN' : 'SERVER')
+      );
+    }
+
+    return res.arrayBuffer();
+  },
+};
+
+export const sessionsApi = {
+  list: (libraryId) => {
+    const qs = libraryId ? `?library_id=${encodeURIComponent(libraryId)}` : '';
+    return request(`/api/reading-sessions${qs}`);
+  },
+
+  sync: (payload) =>
+    request('/api/reading-sessions/sync', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  syncKeepalive: (payload) => {
+    const token = tokenStore.get();
+    if (!token) return;
+    fetch(`${BASE_URL}/api/reading-sessions/sync`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  },
+};
+
+export const bookmarksApi = {
+  list: (libraryId) => {
+    const qs = libraryId ? `?library_id=${encodeURIComponent(libraryId)}` : '';
+    return request(`/api/bookmarks${qs}`);
+  },
+
+  create: (payload) =>
+    request('/api/bookmarks', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  remove: (id) => request(`/api/bookmarks/${id}`, { method: 'DELETE' }),
+};
+
+export const analyticsApi = {
+  overview: () => request('/api/analytics/overview'),
+};
+
+export const libraryApi = {
+  list: async ({ status = '', search = '', sort = 'recent' } = {}) => {
+    const qs = new URLSearchParams();
+    if (status && status !== 'all') qs.set('status', status);
+    if (search) qs.set('search', search);
+    if (sort) qs.set('sort', sort);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const data = await request(`/api/library${suffix}`);
+    return Array.isArray(data?.items) ? data.items : [];
+  },
+
+  get: (id) => request(`/api/library/${id}`),
+
+  byCatalog: (catalogBookId) => request(`/api/library/by-catalog/${catalogBookId}`),
+
+  save: async ({ catalog_book_id, shelf_status = 'want_to_read', preferred_format } = {}) => {
+    const data = await request('/api/library', {
+      method: 'POST',
+      body: { catalog_book_id, shelf_status, preferred_format },
+    });
+    return data?.item;
+  },
+
+  update: async (id, payload) => {
+    const data = await request(`/api/library/${id}`, {
+      method: 'PATCH',
+      body: payload,
+    });
+    return data?.item;
+  },
+
+  remove: (id) => request(`/api/library/${id}`, { method: 'DELETE' }),
+};
+
 export const adminApi = {
   overview: () => request('/api/admin/overview'),
 
@@ -260,4 +407,22 @@ export const adminApi = {
   auditLogs: (limit = 50) => request(`/api/admin/audit-logs?limit=${limit}`),
 
   system: () => request('/api/admin/system'),
+
+  catalog: ({ search = '', source = '', access = '', visibility = '' } = {}) => {
+    const qs = new URLSearchParams();
+    if (search) qs.set('search', search);
+    if (source && source !== 'all') qs.set('source', source);
+    if (access && access !== 'all') qs.set('access', access);
+    if (visibility && visibility !== 'all') qs.set('visibility', visibility);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/api/admin/catalog${suffix}`);
+  },
+
+  moderateCatalog: (id, payload) =>
+    request(`/api/admin/catalog/${id}/moderate`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  providerHealth: () => request('/api/admin/providers/health'),
 };

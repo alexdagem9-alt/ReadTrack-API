@@ -6,6 +6,7 @@ import { useI18n } from '../i18n/I18nContext.jsx';
 import {
   BookIcon,
   BookmarkIcon,
+  CompassIcon,
   GlobeIcon,
   HistoryIcon,
   HomeIcon,
@@ -24,6 +25,7 @@ function NavLinks({ onNavigate }) {
 
   const items = [
     { to: '/', label: t('nav.dashboard'), icon: HomeIcon, end: true },
+    { to: '/discover', label: t('nav.discover'), icon: CompassIcon },
     { to: '/books', label: t('nav.library'), icon: BookIcon },
     { to: '/progress', label: t('nav.history'), icon: HistoryIcon },
     { to: '/settings', label: t('nav.settings'), icon: SettingsIcon },
