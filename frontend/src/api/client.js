@@ -20,8 +20,6 @@ const REQUEST_TIMEOUT_MS = 45000;
 const TOKEN_KEY = 'readtrack.jwt';
 const USER_KEY = 'readtrack.user';
 
-export const API_ORIGIN = BASE_URL;
-
 export const tokenStore = {
   get() {
     return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY);
@@ -125,7 +123,6 @@ async function request(path, { method = 'GET', body, auth = true, emptyOn404 = f
 
 export const systemApi = {
   health: () => request('/health', { auth: false }),
-  dbTest: () => request('/db_test', { auth: false }),
   servicesStatus: () => request('/api/services/status', { auth: false }),
 };
 
@@ -145,6 +142,40 @@ export const authApi = {
     }),
 
   me: () => request('/api/users/me'),
+
+  updateProfile: ({ username, email, current_password }) =>
+    request('/api/users/me', {
+      method: 'PATCH',
+      body: {
+        ...(username !== undefined ? { username: username.trim() } : {}),
+        ...(email !== undefined ? { email: email.trim() } : {}),
+        ...(current_password ? { current_password } : {}),
+      },
+    }),
+
+  updatePreferences: (preferences) =>
+    request('/api/users/me/preferences', {
+      method: 'PATCH',
+      body: preferences,
+    }),
+
+  changePassword: ({ current_password, new_password }) =>
+    request('/api/users/me/password', {
+      method: 'PUT',
+      body: { current_password, new_password },
+    }),
+
+  logoutAll: () =>
+    request('/api/users/me/logout-all', {
+      method: 'POST',
+    }),
+
+  exportData: () => request('/api/users/me/export'),
+
+  deleteAccount: () =>
+    request('/api/users/me', {
+      method: 'DELETE',
+    }),
 };
 
 export const bookApi = {

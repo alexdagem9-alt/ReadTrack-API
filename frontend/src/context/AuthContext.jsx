@@ -71,6 +71,18 @@ export function AuthProvider({ children }) {
     return freshUser;
   }, []);
 
+  const updateSession = useCallback((nextUser, nextToken) => {
+    if (nextToken) {
+      const remember = Boolean(localStorage.getItem('readtrack.jwt'));
+      tokenStore.set(nextToken, nextUser || user, remember);
+    } else if (nextUser) {
+      tokenStore.updateUser(nextUser);
+    }
+    if (nextUser) {
+      setUser(nextUser);
+    }
+  }, [user]);
+
   const logout = useCallback(() => {
     tokenStore.clear();
     setUser(null);
@@ -94,6 +106,7 @@ export function AuthProvider({ children }) {
         login,
         register,
         refreshProfile,
+        updateSession,
         logout,
       }}
     >

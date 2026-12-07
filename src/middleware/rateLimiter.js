@@ -35,3 +35,15 @@ export const catalogLimiter = rateLimit({
         message: 'Too many catalog requests. Please slow down and try again.'
     }
 });
+
+// Sensitive account mutations rate limiter (password change, account deletion, data export)
+export const sensitiveAccountLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many sensitive account requests. Please try again later.'
+    }
+});

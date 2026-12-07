@@ -9,6 +9,10 @@ const VALID_READING_ACCESS = new Set(Object.values(READING_ACCESS));
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_PG_INT = 2147483647;
 
+function escapeLike(value) {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 async function recordAudit(actorId, action, targetType, targetId, details = {}) {
   try {
     await pool.query(
@@ -92,15 +96,15 @@ export const getAdminOverview = async (req, res) => {
 // GET /api/admin/users (admin, super_admin)
 export const getAllUsers = async (req, res) => {
   try {
-    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : '';
     const role = typeof req.query.role === 'string' ? req.query.role : '';
     const status = typeof req.query.status === 'string' ? req.query.status : '';
     const conditions = [];
     const params = [];
 
     if (rawSearch) {
-      params.push(`%${rawSearch}%`);
-      conditions.push(`(u.username ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
+      params.push(`%${escapeLike(rawSearch)}%`);
+      conditions.push(`(u.username ILIKE $${params.length} ESCAPE '\\' OR u.email ILIKE $${params.length} ESCAPE '\\')`);
     }
     if (VALID_ROLES.includes(role)) {
       params.push(role);
@@ -238,7 +242,7 @@ export const updateUserRole = async (req, res) => {
 
     const updated = await pool.query(
       `UPDATE users
-       SET role = $1, updated_at = CURRENT_TIMESTAMP
+       SET role = $1, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP
        WHERE id = $2
        RETURNING id, username, email, role, is_active, updated_at`,
       [role, targetId]
@@ -299,7 +303,7 @@ export const updateUserStatus = async (req, res) => {
 
     const updated = await pool.query(
       `UPDATE users
-       SET is_active = $1, updated_at = CURRENT_TIMESTAMP
+       SET is_active = $1, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP
        WHERE id = $2
        RETURNING id, username, email, role, is_active, updated_at`,
       [is_active, targetId]
@@ -364,13 +368,13 @@ export const deleteUserBySuperAdmin = async (req, res) => {
 // GET /api/admin/books (admin, super_admin)
 export const getAllBooksAdmin = async (req, res) => {
   try {
-    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : '';
     const params = [];
     let whereClause = '';
 
     if (rawSearch) {
-      params.push(`%${rawSearch}%`);
-      whereClause = `WHERE b.title ILIKE $1 OR b.author ILIKE $1 OR u.username ILIKE $1 OR u.email ILIKE $1`;
+      params.push(`%${escapeLike(rawSearch)}%`);
+      whereClause = `WHERE b.title ILIKE $1 ESCAPE '\\' OR b.author ILIKE $1 ESCAPE '\\' OR u.username ILIKE $1 ESCAPE '\\' OR u.email ILIKE $1 ESCAPE '\\'`;
     }
 
     const result = await pool.query(

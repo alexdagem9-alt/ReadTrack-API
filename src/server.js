@@ -13,6 +13,7 @@ import readingSessionRoutes from './routes/readingSessionRoutes.js';
 import bookmarkRoutes from './routes/bookmarkRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
 import { generalLimiter } from './middleware/rateLimiter.js';
+import { authenticateToken, requireRole } from './middleware/auth.js';
 
 // Load environment variables
 dotenv.config();
@@ -26,10 +27,19 @@ if (!process.env.JWT_SECRET) {
 }
 
 const app = express();
+app.disable('x-powered-by');
 const PORT = Number.parseInt(process.env.PORT, 10) || 5000;
 
 // TRUST RENDER PROXY
 app.set('trust proxy', 1);
+
+// SECURITY HEADERS
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 function normalizeOrigin(value) {
   return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
@@ -78,8 +88,8 @@ app.get('/health', (req, res) => {
   });
 });
 
-// DATABASE TEST
-app.get('/db_test', async (req, res) => {
+// DATABASE TEST (Admin / Super Admin only)
+app.get('/db_test', authenticateToken, requireRole('admin', 'super_admin'), async (req, res) => {
   try {
     const result = await pool.query('SELECT NOW()');
 

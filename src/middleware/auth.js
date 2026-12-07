@@ -32,9 +32,9 @@ export const authenticateToken = async (req, res, next) => {
       { algorithms: ['HS256'] }
     );
 
-    // Always verify fresh role & active status from PostgreSQL
+    // Always verify fresh role, active status, and token_version from PostgreSQL
     const userRes = await pool.query(
-      'SELECT id, username, email, role, is_active FROM users WHERE id = $1',
+      'SELECT id, username, email, role, is_active, token_version, preferences, created_at FROM users WHERE id = $1',
       [decoded.id]
     );
 
@@ -48,6 +48,15 @@ export const authenticateToken = async (req, res, next) => {
     if (!currentUser.is_active) {
       return res.status(403).json({
         message: 'Account is deactivated. Contact an administrator.'
+      });
+    }
+
+    if (
+      decoded.token_version !== undefined &&
+      decoded.token_version !== currentUser.token_version
+    ) {
+      return res.status(401).json({
+        message: 'Session has been invalidated. Please sign in again.'
       });
     }
 
